@@ -102,6 +102,10 @@ if (!nested2.isComplete()) throw new Error("Failed Step 2");
 session.finalizeNestedProof(nested2, 'h_cAB_ne0');
 
 
+// We'll also record the reverse of the midpoint relation for convenience.
+session.runCommand({ cmd: '重反', oldName: 'hm', newName: 'hm_rev' });
+
+
 // =================================================================
 // Step 3: Prove the Complex Algebra Identity (h_Re_connection).
 // Identity: Re(X*cY) = Re(X/Y) * |Y|^2.
@@ -114,12 +118,13 @@ const Goal3 = Expr.eq(
     Expr.Re(Expr.mul(E_O_minus_M, E_conj_A_minus_B)),
     Expr.mul(Expr.Re(Expr.div(E_O_minus_M, E_A_minus_B)), E_sqnorm_AB)
 );
+const E_U = Expr.div(E_O_minus_M, E_A_minus_B);
+const E_V = Expr.div(Expr.conj(E_O_minus_M), Expr.conj(E_A_minus_B));
 const nested3 = session.startNestedProof(Goal3);
 
 // Expand definitions (Re, sqnorm).
 nested3.runCommand({ cmd: '再写', equalityName: 're_def', occurrence: 1 });
 nested3.runCommand({ cmd: '再写', equalityName: 're_def', occurrence: 1 });
-nested3.runCommand({ cmd: '再写', equalityName: 'sqnorm_def', occurrence: 1 });
 
 // Manual normalization of conjugates.
 // Let X=O-M, Y=A-B. State: (X*cY + c(X*cY))/2 = ((X/Y + c(X/Y))/2) * (Y*cY)
@@ -135,9 +140,82 @@ nested3.runCommand({ cmd: '再写', equalityName: 'conj_div', occurrence: 1 });
 // Occurrence tracking: This is the first remaining conjugate.
 nested3.runCommand({ cmd: '再写', equalityName: 'conj_inv', occurrence: 1 });
 
-// Use '多能'. Denominators are Y=(A-B) and cY=conj(A-B).
-// We provide proofs matching these exact structures.
-nested3.runCommand({ cmd: '多能', denomProofs: ['h_AB_ne0', 'h_cAB_ne0'] });
+// Expand the RHS to distribute the product over the sum before simplification.
+const nested3_expand = nested3.startNestedProof(Expr.eq(
+    Expr.mul(Expr.div(Expr.add(E_U, E_V), C2), E_sqnorm_AB),
+    Expr.div(
+        Expr.add(
+            Expr.mul(E_U, E_sqnorm_AB),
+            Expr.mul(E_V, E_sqnorm_AB)
+        ),
+        C2
+    )
+));
+nested3_expand.runCommand({ cmd: '多能', denomProofs: ['h_AB_ne0', 'h_cAB_ne0'] });
+if (!nested3_expand.isComplete()) throw new Error("Failed Step 3 (expand)");
+nested3.finalizeNestedProof(nested3_expand, 'h_RHS_expand');
+
+// Lemma: (O-M)/(A-B) * |A-B|^2 = (O-M) * conj(A-B).
+const nested3_cancelAB = nested3.startNestedProof(Expr.eq(
+    Expr.mul(E_U, E_A_minus_B),
+    E_O_minus_M
+));
+nested3_cancelAB.runCommand({ cmd: '多能', denomProofs: ['h_AB_ne0'] });
+if (!nested3_cancelAB.isComplete()) throw new Error("Failed Step 3 (cancel AB)");
+nested3.finalizeNestedProof(nested3_cancelAB, 'h_cancel_AB');
+
+const nested3_term1 = nested3.startNestedProof(Expr.eq(
+    Expr.mul(E_U, E_sqnorm_AB),
+    Expr.mul(E_O_minus_M, E_conj_A_minus_B)
+));
+nested3_term1.runCommand({ cmd: '再写', equalityName: 'sqnorm_def', occurrence: 1 });
+const nested3_term1_assoc = nested3_term1.startNestedProof(Expr.eq(
+    Expr.mul(E_U, Expr.mul(E_A_minus_B, E_conj_A_minus_B)),
+    Expr.mul(Expr.mul(E_U, E_A_minus_B), E_conj_A_minus_B)
+));
+nested3_term1_assoc.runCommand({ cmd: '多能', denomProofs: ['h_AB_ne0'] });
+if (!nested3_term1_assoc.isComplete()) throw new Error("Failed Step 3 (assoc1)");
+nested3_term1.finalizeNestedProof(nested3_term1_assoc, 'h_assoc_term1');
+nested3_term1.runCommand({ cmd: '再写', equalityName: 'h_assoc_term1' });
+nested3_term1.runCommand({ cmd: '再写', equalityName: 'h_cancel_AB' });
+nested3_term1.runCommand({ cmd: '多能' });
+if (!nested3_term1.isComplete()) throw new Error("Failed Step 3 (term1)");
+nested3.finalizeNestedProof(nested3_term1, 'h_RHS_term1');
+
+// Lemma: conj(O-M)/conj(A-B) * |A-B|^2 = conj(O-M) * (A-B).
+const nested3_cancel_cAB = nested3.startNestedProof(Expr.eq(
+    Expr.mul(E_V, Expr.conj(E_A_minus_B)),
+    Expr.conj(E_O_minus_M)
+));
+nested3_cancel_cAB.runCommand({ cmd: '多能', denomProofs: ['h_cAB_ne0'] });
+if (!nested3_cancel_cAB.isComplete()) throw new Error("Failed Step 3 (cancel conj AB)");
+nested3.finalizeNestedProof(nested3_cancel_cAB, 'h_cancel_cAB');
+
+const nested3_term2 = nested3.startNestedProof(Expr.eq(
+    Expr.mul(E_V, E_sqnorm_AB),
+    Expr.mul(Expr.conj(E_O_minus_M), E_A_minus_B)
+));
+nested3_term2.runCommand({ cmd: '再写', equalityName: 'sqnorm_def', occurrence: 1 });
+const nested3_term2_assoc = nested3_term2.startNestedProof(Expr.eq(
+    Expr.mul(E_V, Expr.mul(E_A_minus_B, E_conj_A_minus_B)),
+    Expr.mul(Expr.mul(E_V, Expr.conj(E_A_minus_B)), E_A_minus_B)
+));
+nested3_term2_assoc.runCommand({ cmd: '多能', denomProofs: ['h_cAB_ne0'] });
+if (!nested3_term2_assoc.isComplete()) throw new Error("Failed Step 3 (assoc2)");
+nested3_term2.finalizeNestedProof(nested3_term2_assoc, 'h_assoc_term2');
+nested3_term2.runCommand({ cmd: '再写', equalityName: 'h_assoc_term2' });
+nested3_term2.runCommand({ cmd: '再写', equalityName: 'h_cancel_cAB' });
+nested3_term2.runCommand({ cmd: '多能' });
+if (!nested3_term2.isComplete()) throw new Error("Failed Step 3 (term2)");
+nested3.finalizeNestedProof(nested3_term2, 'h_RHS_term2');
+
+// Apply the helper lemmas to the goal.
+nested3.runCommand({ cmd: '再写', equalityName: 'h_RHS_expand' });
+nested3.runCommand({ cmd: '再写', equalityName: 'h_RHS_term1' });
+nested3.runCommand({ cmd: '再写', equalityName: 'h_RHS_term2' });
+
+// Final simplification; no remaining denominators require justification.
+nested3.runCommand({ cmd: '多能' });
 
 if (!nested3.isComplete()) throw new Error("Failed Step 3");
 session.finalizeNestedProof(nested3, 'h_Re_connection');
@@ -270,13 +348,20 @@ const nested4_4 = session.startNestedProof(Goal4);
 
 // 1. Rewrite O-A and O-B using the connections established in 4.3.
 nested4_4.runCommand({ cmd: '再写', equalityName: 'h_OA_is_XmY' });
+nested4_4.runCommand({ cmd: '再写', equalityName: 'hm_rev' });
 nested4_4.runCommand({ cmd: '再写', equalityName: 'h_OB_is_XpY' });
+nested4_4.runCommand({ cmd: '再写', equalityName: 'hm_rev' });
 
 // 2. Rewrite LHS using the algebraic identity h_DiffSquares (4.1).
 nested4_4.runCommand({ cmd: '再写', equalityName: 'h_DiffSquares' });
 
 // 3. Rewrite LHS using the RHS connection h_RHS_Connection (4.2).
 nested4_4.runCommand({ cmd: '再写', equalityName: 'h_RHS_Connection' });
+nested4_4.runCommand({ cmd: '再写', equalityName: 're_def', occurrence: 1 });
+nested4_4.runCommand({ cmd: '再写', equalityName: 'conj_mul', occurrence: 1 });
+nested4_4.runCommand({ cmd: '再写', equalityName: 'conj_inv', occurrence: 1 });
+printGoal(nested4_4);
+nested4_4.runCommand({ cmd: '多能' });
 // Goal: RHS = RHS. (Implicitly complete).
 
 if (!nested4_4.isComplete()) throw new Error("Failed Step 4.4");
@@ -294,13 +379,14 @@ console.log("--- Step 5.1: Proving |O-A|^2 - |O-B|^2 = 0 (h_Diff_Zero) ---");
 const Goal5_1 = Expr.eq(Expr.sub(E_sqnorm_OA, E_sqnorm_OB), C0);
 const nested5_1 = session.startNestedProof(Goal5_1);
 
-// 1. Rewrite the LHS using h_GeometricIdentity.
-nested5_1.runCommand({ cmd: '再写', equalityName: 'h_GeometricIdentity' });
+// 1. Rewrite the LHS using the algebraic identity and connection lemmas.
+nested5_1.runCommand({ cmd: '再写', equalityName: 'h_DiffSquares' });
+nested5_1.runCommand({ cmd: '再写', equalityName: 'h_RHS_Connection' });
 
-// 2. Rewrite the Re(...) term using h_Re_connection (Step 3).
+// 2. Replace Re((O-M)*conj(A-B)) using the Step 3 identity.
 nested5_1.runCommand({ cmd: '再写', equalityName: 'h_Re_connection' });
 
-// 3. Use the main hypothesis 'hp'.
+// 3. Use the perpendicularity hypothesis hp.
 nested5_1.runCommand({ cmd: '再写', equalityName: 'hp' });
 
 // 4. Algebraic simplification.
