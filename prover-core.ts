@@ -9,15 +9,24 @@ const hash = (x: string) => "aa" + createHash("sha256").update(x + runtimeNonce)
 // AST Types
 ////////////////////////
 
+export type Sort = 'real' | 'complex';
+
 export type Expr = VarNode | ConstNode | OpNode | FuncNode;
-export interface VarNode { type: 'var'; name: string; }
-export interface ConstNode { type: 'const'; value: string | number; }
+export interface VarNode { type: 'var'; name: string; sort: Sort; }
+export interface ConstNode { type: 'const'; value: string | number; sort: Sort; }
 export interface OpNode { type: 'op'; op: 'add' | 'sub' | 'mul' | 'div' | 'neg' | 'pow'; args: Expr[]; }
-export interface FuncNode { type: 'func'; name: string; args: Expr[]; }
+export interface FuncNode { type: 'func'; name: string; args: Expr[]; sort?: Sort; }
 
 export interface FactEq { kind: 'eq'; lhs: Expr; rhs: Expr; }
 export interface FactNeq { kind: 'neq'; lhs: Expr; rhs: Expr; }
-export type Fact = FactEq | FactNeq;
+export interface FactCmp { kind: 'lt' | 'le' | 'gt' | 'ge'; lhs: Expr; rhs: Expr; }
+export interface BoundVar { name: string; sort: Sort; }
+export interface FactQuantifier { kind: 'forall' | 'exists'; vars: BoundVar[]; body: Fact; }
+export type Fact = FactEq | FactNeq | FactCmp | FactQuantifier;
+
+export function isBinaryFact(f: Fact): f is FactEq | FactNeq | FactCmp {
+  return f.kind === 'eq' || f.kind === 'neq' || f.kind === 'lt' || f.kind === 'le' || f.kind === 'gt' || f.kind === 'ge';
+}
 
 ////////////////////////
 // Commands
@@ -39,8 +48,8 @@ export function deepClone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
 export function exprEquals(a: Expr, b: Expr): boolean {
   if (a.type !== b.type) return false;
   switch (a.type) {
-    case 'var': return (b as VarNode).name === a.name;
-    case 'const': return (b as ConstNode).value === a.value;
+    case 'var': return (b as VarNode).name === a.name && (b as VarNode).sort === a.sort;
+    case 'const': return (b as ConstNode).value === a.value && (b as ConstNode).sort === a.sort;
     case 'op': {
       const B = b as OpNode; if (a.op !== B.op) return false; if (a.args.length !== B.args.length) return false;
       for (let i = 0; i < a.args.length; i++) if (!exprEquals(a.args[i], B.args[i])) return false;
@@ -55,6 +64,33 @@ export function exprEquals(a: Expr, b: Expr): boolean {
 }
 
 export type Path = (number | 'lhs' | 'rhs')[];
+
+export function factEquals(a: Fact, b: Fact): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'eq':
+    case 'neq':
+    case 'lt':
+    case 'le':
+    case 'gt':
+    case 'ge': {
+      const A = a as FactEq | FactNeq | FactCmp;
+      const B = b as FactEq | FactNeq | FactCmp;
+      return exprEquals(A.lhs, B.lhs) && exprEquals(A.rhs, B.rhs);
+    }
+    case 'forall':
+    case 'exists': {
+      const A = a as FactQuantifier;
+      const B = b as FactQuantifier;
+      if (A.vars.length !== B.vars.length) return false;
+      for (let i = 0; i < A.vars.length; i++) {
+        if (A.vars[i].name !== B.vars[i].name || A.vars[i].sort !== B.vars[i].sort) return false;
+      }
+      return factEquals(A.body, B.body);
+    }
+  }
+  return false;
+}
 
 export function findOccurrencesInExpr(root: Expr, target: Expr): Path[] {
   const res: Path[] = [];
@@ -134,27 +170,38 @@ function canProveNonZero(expr: Expr, component: Expr): boolean {
 // Expr factory
 ////////////////////////
 export const Expr = {
-  var: (name: string): VarNode => ({ type: 'var', name }),
-  const: (v: string | number): ConstNode => ({ type: 'const', value: v }),
+  var: (name: string, sort: Sort = 'complex'): VarNode => ({ type: 'var', name, sort }),
+  realVar: (name: string): VarNode => Expr.var(name, 'real'),
+  complexVar: (name: string): VarNode => Expr.var(name, 'complex'),
+  const: (v: string | number, sort?: Sort): ConstNode => ({ type: 'const', value: v, sort: sort || (typeof v === 'number' ? 'real' : 'complex') }),
+  realConst: (v: number): ConstNode => Expr.const(v, 'real'),
+  complexConst: (v: string | number): ConstNode => Expr.const(v, 'complex'),
   add: (...args: Expr[]) => ({ type: 'op', op: 'add', args } as OpNode),
   sub: (a: Expr, b: Expr) => ({ type: 'op', op: 'sub', args: [a, b] } as OpNode),
   mul: (...args: Expr[]) => ({ type: 'op', op: 'mul', args } as OpNode),
   div: (a: Expr, b: Expr) => ({ type: 'op', op: 'div', args: [a, b] } as OpNode),
   neg: (a: Expr) => ({ type: 'op', op: 'neg', args: [a] } as OpNode),
   pow: (a: Expr, b: Expr) => ({ type: 'op', op: 'pow', args: [a, b] } as OpNode),
-  func: (name: string, ...args: Expr[]) => ({ type: 'func', name, args } as FuncNode),
-  conj: (x: Expr) => Expr.func('conj', x),
-  Re: (x: Expr) => Expr.func('Re', x),
-  Im: (x: Expr) => Expr.func('Im', x),
-  sqnorm: (x: Expr) => Expr.func('sqnorm', x),
+  func: (name: string, args: Expr[], sort?: Sort) => ({ type: 'func', name, args, sort } as FuncNode),
+  conj: (x: Expr) => Expr.func('conj', [x], 'complex'),
+  Re: (x: Expr) => Expr.func('Re', [x], 'real'),
+  Im: (x: Expr) => Expr.func('Im', [x], 'real'),
+  sqnorm: (x: Expr) => Expr.func('sqnorm', [x], 'real'),
+  toComplex: (x: Expr) => Expr.func('real_to_complex', [x], 'complex'),
   eq: (a: Expr, b: Expr): FactEq => ({ kind: 'eq', lhs: a, rhs: b }),
   neq: (a: Expr, b: Expr): FactNeq => ({ kind: 'neq', lhs: a, rhs: b }),
+  lt: (a: Expr, b: Expr): FactCmp => ({ kind: 'lt', lhs: a, rhs: b }),
+  le: (a: Expr, b: Expr): FactCmp => ({ kind: 'le', lhs: a, rhs: b }),
+  gt: (a: Expr, b: Expr): FactCmp => ({ kind: 'gt', lhs: a, rhs: b }),
+  ge: (a: Expr, b: Expr): FactCmp => ({ kind: 'ge', lhs: a, rhs: b }),
+  forall: (vars: BoundVar | BoundVar[], body: Fact): FactQuantifier => ({ kind: 'forall', vars: Array.isArray(vars) ? vars.map(v => ({ ...v })) : [{ ...(vars as BoundVar) }], body: deepClone(body) }),
+  exists: (vars: BoundVar | BoundVar[], body: Fact): FactQuantifier => ({ kind: 'exists', vars: Array.isArray(vars) ? vars.map(v => ({ ...v })) : [{ ...(vars as BoundVar) }], body: deepClone(body) }),
 };
 
 ////////////////////////
 // mathjs conversion: two variants
 ////////////////////////
-const OPAQUE_FUNC_MAP: Record<string, string> = { conj: 'F_CONJ', Re: 'F_RE', Im: 'F_IM', sqnorm: 'F_SQNORM' };
+const OPAQUE_FUNC_MAP: Record<string, string> = { conj: 'F_CONJ', Re: 'F_RE', Im: 'F_IM', sqnorm: 'F_SQNORM', real_to_complex: 'F_REAL_TO_COMPLEX' };
 export function exprToMathJSStringOpaque(expr: Expr): string {
   switch (expr.type) {
     case 'var': return expr.name;
@@ -199,6 +246,10 @@ export function exprToMathJSStringReal(expr: Expr): string {
         const a = argStrs[0];
         return `(${a} * conj(${a}))`;
       }
+      if (expr.name === 'real_to_complex') {
+        const a = argStrs[0];
+        return `complex(${a}, 0)`;
+      }
       return `${expr.name}(${argStrs.join(',')})`;
     }
   }
@@ -238,8 +289,14 @@ function patternMatch(pattern: Expr, node: Expr, bindings: Bindings): boolean {
     return true;
   }
   if (pattern.type !== node.type) return false;
-  if (pattern.type === 'const') return (node as ConstNode).value === (pattern as ConstNode).value;
-  if (pattern.type === 'var') return (pattern as VarNode).name === (node as VarNode).name;
+  if (pattern.type === 'const') {
+    const p = pattern as ConstNode; const n = node as ConstNode;
+    return n.value === p.value && n.sort === p.sort;
+  }
+  if (pattern.type === 'var') {
+    const p = pattern as VarNode; const n = node as VarNode;
+    return p.name === n.name && p.sort === n.sort;
+  }
   if (pattern.type === 'op') {
     const p = pattern as OpNode; const n = node as OpNode;
     if (p.op !== n.op) return false; if (p.args.length !== n.args.length) return false;
@@ -281,15 +338,15 @@ function findPatternOccurrencesInExpr(root: Expr, pattern: Expr): Array<{ path: 
 // Default named rewrite rules
 ////////////////////////
 export const DEFAULT_REWRITE_RULES: Record<string, { lhs: Expr; rhs: Expr }> = {
-  conj_inv: { lhs: Expr.func('conj', Expr.func('conj', Expr.var('?a'))), rhs: Expr.var('?a') },
-  conj_add: { lhs: Expr.func('conj', Expr.add(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.add(Expr.func('conj', Expr.var('?a')), Expr.func('conj', Expr.var('?b'))) },
-  conj_mul: { lhs: Expr.func('conj', Expr.mul(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.mul(Expr.func('conj', Expr.var('?a')), Expr.func('conj', Expr.var('?b'))) },
-  conj_sub: { lhs: Expr.func('conj', Expr.sub(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.sub(Expr.func('conj', Expr.var('?a')), Expr.func('conj', Expr.var('?b'))) },
-  conj_div: { lhs: Expr.func('conj', Expr.div(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.div(Expr.func('conj', Expr.var('?a')), Expr.func('conj', Expr.var('?b'))) },
-  conj_neg: { lhs: Expr.func('conj', Expr.neg(Expr.var('?a'))), rhs: Expr.neg(Expr.func('conj', Expr.var('?a'))) },
-  sqnorm_def: { lhs: Expr.func('sqnorm', Expr.var('?a')), rhs: Expr.mul(Expr.var('?a'), Expr.func('conj', Expr.var('?a'))) },
-  re_def: { lhs: Expr.func('Re', Expr.var('?a')), rhs: Expr.div(Expr.add(Expr.var('?a'), Expr.func('conj', Expr.var('?a'))), Expr.const(2)) },
-  im_def: { lhs: Expr.func('Im', Expr.var('?a')), rhs: Expr.div(Expr.sub(Expr.var('?a'), Expr.func('conj', Expr.var('?a'))), Expr.mul(Expr.const(2), Expr.var('i'))) },
+  conj_inv: { lhs: Expr.conj(Expr.conj(Expr.var('?a'))), rhs: Expr.var('?a') },
+  conj_add: { lhs: Expr.conj(Expr.add(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.add(Expr.conj(Expr.var('?a')), Expr.conj(Expr.var('?b'))) },
+  conj_mul: { lhs: Expr.conj(Expr.mul(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.mul(Expr.conj(Expr.var('?a')), Expr.conj(Expr.var('?b'))) },
+  conj_sub: { lhs: Expr.conj(Expr.sub(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.sub(Expr.conj(Expr.var('?a')), Expr.conj(Expr.var('?b'))) },
+  conj_div: { lhs: Expr.conj(Expr.div(Expr.var('?a'), Expr.var('?b'))), rhs: Expr.div(Expr.conj(Expr.var('?a')), Expr.conj(Expr.var('?b'))) },
+  conj_neg: { lhs: Expr.conj(Expr.neg(Expr.var('?a'))), rhs: Expr.neg(Expr.conj(Expr.var('?a'))) },
+  sqnorm_def: { lhs: Expr.sqnorm(Expr.var('?a')), rhs: Expr.mul(Expr.var('?a'), Expr.conj(Expr.var('?a'))) },
+  re_def: { lhs: Expr.Re(Expr.var('?a')), rhs: Expr.div(Expr.add(Expr.var('?a'), Expr.conj(Expr.var('?a'))), Expr.const(2)) },
+  im_def: { lhs: Expr.Im(Expr.var('?a')), rhs: Expr.div(Expr.sub(Expr.var('?a'), Expr.conj(Expr.var('?a'))), Expr.mul(Expr.const(2), Expr.var('i'))) },
   i_square: { lhs: Expr.mul(Expr.var('i'), Expr.var('i')), rhs: Expr.const(-1) },
 };
 
@@ -389,8 +446,8 @@ export class Prover {
     for (const d of needed) {
       let matched = false;
       for (const name of supplied) {
-        const f = state.context.getFact(name)!;
-        if (exprEquals(f.lhs, d)) { matched = true; break; }
+        const f = state.context.getFact(name);
+        if (f && f.kind === 'neq' && exprEquals(f.lhs, d)) { matched = true; break; }
       }
       if (!matched) { this.logger('A denominator was not proven non-zero: ' + exprToReadableString(d)); return false; }
     }
@@ -429,19 +486,23 @@ export class Prover {
     const ruleFromRegistry = (this.rewriteRules && this.rewriteRules[ruleName]);
     if (!isContextEq && !ruleFromRegistry) { this.logger(`再写: neither equality fact nor rewrite rule named '${ruleName}' found`); return false; }
 
+    const goal = state.goal;
+    if (!isBinaryFact(goal)) { this.logger('再写: goal must be a binary fact (with lhs/rhs)'); return false; }
+    const goalFact = goal as FactEq | FactNeq | FactCmp;
+
     const occurrences: Array<{ path: Path; replaceWith: Expr }> = [];
 
     if (isContextEq) {
       const f = ruleFromContext as FactEq;
-      const occA = findOccurrencesInExpr(state.goal.lhs, f.lhs).map(p => ({ path: ['lhs', ...p] as Path, replaceWith: deepClone(f.rhs) }));
-      const occAonR = findOccurrencesInExpr(state.goal.rhs, f.lhs).map(p => ({ path: ['rhs', ...p] as Path, replaceWith: deepClone(f.rhs) }));
+      const occA = findOccurrencesInExpr(goalFact.lhs, f.lhs).map(p => ({ path: ['lhs', ...p] as Path, replaceWith: deepClone(f.rhs) }));
+      const occAonR = findOccurrencesInExpr(goalFact.rhs, f.lhs).map(p => ({ path: ['rhs', ...p] as Path, replaceWith: deepClone(f.rhs) }));
       occurrences.push(...occA, ...occAonR);
     }
 
     if (ruleFromRegistry) {
       const rule = ruleFromRegistry;
-      const occLHS = findPatternOccurrencesInExpr(state.goal.lhs, rule.lhs).map(x => ({ path: ['lhs', ...x.path] as Path, replaceWith: instantiate(rule.rhs, x.bindings) }));
-      const occLHS_R = findPatternOccurrencesInExpr(state.goal.rhs, rule.lhs).map(x => ({ path: ['rhs', ...x.path] as Path, replaceWith: instantiate(rule.rhs, x.bindings) }));
+      const occLHS = findPatternOccurrencesInExpr(goalFact.lhs, rule.lhs).map(x => ({ path: ['lhs', ...x.path] as Path, replaceWith: instantiate(rule.rhs, x.bindings) }));
+      const occLHS_R = findPatternOccurrencesInExpr(goalFact.rhs, rule.lhs).map(x => ({ path: ['rhs', ...x.path] as Path, replaceWith: instantiate(rule.rhs, x.bindings) }));
       occurrences.push(...occLHS, ...occLHS_R);
     }
 
@@ -481,23 +542,71 @@ export class Prover {
       console.log("hooray! it's an explicit completion");
       return true;
     }
-    if (state.goal.kind === 'eq') {
-      if (exprEquals(state.goal.lhs, state.goal.rhs)) return true;
-      for (const k of state.context.keys()) { const f = state.context.getFact(k)!; if (f.kind === 'eq' && exprEquals(f.lhs, state.goal.lhs) && exprEquals(f.rhs, state.goal.rhs)) return true; }
-      return false;
+    const goal = state.goal;
+    switch (goal.kind) {
+      case 'eq': {
+        if (exprEquals(goal.lhs, goal.rhs)) return true;
+        for (const k of state.context.keys()) {
+          const f = state.context.getFact(k)!;
+          if (f.kind === 'eq' && factEquals(f, goal)) return true;
+        }
+        return false;
+      }
+      case 'neq':
+      case 'lt':
+      case 'le':
+      case 'gt':
+      case 'ge': {
+        for (const k of state.context.keys()) {
+          const f = state.context.getFact(k)!;
+          if (f.kind === goal.kind && factEquals(f, goal)) return true;
+        }
+        return false;
+      }
+      case 'forall':
+      case 'exists': {
+        for (const k of state.context.keys()) {
+          const f = state.context.getFact(k)!;
+          if (f.kind === goal.kind && factEquals(f, goal)) return true;
+        }
+        return false;
+      }
+      default:
+        return false;
     }
-    if (state.goal.kind === 'neq') {
-      for (const k of state.context.keys()) { const f = state.context.getFact(k)!; if (f.kind === 'neq' && exprEquals(f.lhs, state.goal.lhs) && exprEquals(f.rhs, state.goal.rhs)) return true; }
-      return false;
-    }
-    return false;
   }
 }
 
 ////////////////////////
 // Helpers & Readable
 ////////////////////////
-export function factToReadable(f: Fact): string { return f.kind === 'eq' ? `${exprToReadableString(f.lhs)} = ${exprToReadableString(f.rhs)}` : `${exprToReadableString(f.lhs)} ≠ ${exprToReadableString(f.rhs)}`; }
+function sortToSymbol(sort: Sort): string { return sort === 'real' ? 'ℝ' : 'ℂ'; }
+
+export function factToReadable(f: Fact): string {
+  switch (f.kind) {
+    case 'eq':
+      return `${exprToReadableString(f.lhs)} = ${exprToReadableString(f.rhs)}`;
+    case 'neq':
+      return `${exprToReadableString(f.lhs)} ≠ ${exprToReadableString(f.rhs)}`;
+    case 'lt':
+      return `${exprToReadableString(f.lhs)} < ${exprToReadableString(f.rhs)}`;
+    case 'le':
+      return `${exprToReadableString(f.lhs)} ≤ ${exprToReadableString(f.rhs)}`;
+    case 'gt':
+      return `${exprToReadableString(f.lhs)} > ${exprToReadableString(f.rhs)}`;
+    case 'ge':
+      return `${exprToReadableString(f.lhs)} ≥ ${exprToReadableString(f.rhs)}`;
+    case 'forall': {
+      const vars = f.vars.map(v => `${v.name}:${sortToSymbol(v.sort)}`).join(', ');
+      return `∀ ${vars}. (${factToReadable(f.body)})`;
+    }
+    case 'exists': {
+      const vars = f.vars.map(v => `${v.name}:${sortToSymbol(v.sort)}`).join(', ');
+      return `∃ ${vars}. (${factToReadable(f.body)})`;
+    }
+  }
+  return '';
+}
 export function exprToReadableString(e: Expr): string {
   if (e.type === 'var') return e.name; if (e.type === 'const') return String(e.value);
   if (e.type === 'op') {
@@ -507,11 +616,38 @@ export function exprToReadableString(e: Expr): string {
     if (e.op === 'sub') return `(${exprToReadableString(e.args[0])} - ${exprToReadableString(e.args[1])})`;
     if (e.op === 'neg') return `(-${exprToReadableString(e.args[0])})`;
   }
-  if (e.type === 'func') return `${e.name}(${e.args.map(exprToReadableString).join(',')})`;
+  if (e.type === 'func') {
+    if (e.name === 'real_to_complex') return `ℂ(${e.args.map(exprToReadableString).join(',')})`;
+    return `${e.name}(${e.args.map(exprToReadableString).join(',')})`;
+  }
   return JSON.stringify(e);
 }
 
-export function collectVarNames(f: Fact): string[] { const s = new Set<string>(); function rec(n: Expr) { if (n.type === 'var') s.add(n.name); else if (n.type === 'op' || n.type === 'func') n.args.forEach(rec); } rec(f.lhs); rec(f.rhs); return [...s]; }
+export function collectVarNames(f: Fact): string[] {
+  const s = new Set<string>();
+  function recExpr(n: Expr) {
+    if (n.type === 'var') s.add(n.name);
+    else if (n.type === 'op' || n.type === 'func') n.args.forEach(recExpr);
+  }
+  function recFact(fact: Fact) {
+    switch (fact.kind) {
+      case 'eq':
+      case 'neq':
+      case 'lt':
+      case 'le':
+      case 'gt':
+      case 'ge':
+        recExpr(fact.lhs); recExpr(fact.rhs); break;
+      case 'forall':
+      case 'exists':
+        fact.vars.forEach(v => s.add(v.name));
+        recFact(fact.body);
+        break;
+    }
+  }
+  recFact(f);
+  return [...s];
+}
 
 ////////////////////////
 // Exports

@@ -32,7 +32,11 @@ The Chinese Theorem Prover is a formal proof system where:
 
 ### Facts
 - **Equality (eq)**: States that two expressions are equal (e.g., `x + 1 = 5`)
-- **Inequality (neq)**: States that two expressions are not equal (e.g., `x ≠ 0`)
+- **Disequality (neq)**: States that two expressions are not equal (e.g., `x ≠ 0`)
+- **Real comparisons (lt/le/gt/ge)**: Strict and non-strict inequalities over real-sorted expressions
+- **Quantifiers (forall/exists)**: Universally or existentially quantify real or complex variables within a fact
+
+Every variable or constant belongs to one of two sorts: **real** (`ℝ`) or **complex** (`ℂ`). Use `Expr.realVar('x')` / `Expr.complexVar('z')` (and their `Expr.realConst` counterparts) to construct explicitly sorted expressions. When a real term needs to live in the complex sort, inject it with `Expr.toComplex(realExpr)`, which corresponds to the canonical embedding ℝ → ℂ.
 
 ### Expressions
 Expressions are built from:
@@ -40,6 +44,7 @@ Expressions are built from:
 - **Constants**: Numbers like `0`, `1`, `-5`, or special values like `i`
 - **Operations**: `add` (+), `sub` (-), `mul` (*), `div` (/), `neg` (-), `pow` (^)
 - **Functions**: `conj` (conjugate), `Re` (real part), `Im` (imaginary part), `sqnorm` (squared norm)
+- **Sort bridge**: `toComplex` injects real expressions into the complex sort
 
 ### Commands (Chinese Names)
 
@@ -158,72 +163,58 @@ Expressions are built from:
 
 ## Expression Building Examples
 
-### Simple variable
+### Complex variable
 ```json
-{"type": "var", "name": "x"}
+{"type": "var", "name": "z", "sort": "complex"}
 ```
 
-### Constant
+### Real constant
 ```json
-{"type": "const", "value": 5}
+{"type": "const", "value": 5, "sort": "real"}
 ```
 
-### Addition: x + y
+### Addition: x + y (real variables)
 ```json
 {
   "type": "op",
   "op": "add",
   "args": [
-    {"type": "var", "name": "x"},
-    {"type": "var", "name": "y"}
+    {"type": "var", "name": "x", "sort": "real"},
+    {"type": "var", "name": "y", "sort": "real"}
   ]
 }
 ```
 
-### Division: a / b
-```json
-{
-  "type": "op",
-  "op": "div",
-  "args": [
-    {"type": "var", "name": "a"},
-    {"type": "var", "name": "b"}
-  ]
-}
-```
-
-### Function: conj(x)
+### Function: conj(z)
 ```json
 {
   "type": "func",
   "name": "conj",
-  "args": [{"type": "var", "name": "x"}]
+  "sort": "complex",
+  "args": [{"type": "var", "name": "z", "sort": "complex"}]
 }
 ```
 
-### Complex: (x + 1) * (x - 1)
+### Real-to-complex bridge
 ```json
 {
-  "type": "op",
-  "op": "mul",
-  "args": [
-    {
-      "type": "op",
-      "op": "add",
-      "args": [
-        {"type": "var", "name": "x"},
-        {"type": "const", "value": 1}
-      ]
-    },
-    {
-      "type": "op",
-      "op": "sub",
-      "args": [
-        {"type": "var", "name": "x"},
-        {"type": "const", "value": 1}
-      ]
-    }
-  ]
+  "type": "func",
+  "name": "real_to_complex",
+  "sort": "complex",
+  "args": [{"type": "var", "name": "x", "sort": "real"}]
+}
+```
+
+### Quantified statement: ∀ x:ℝ. x < 1
+```json
+{
+  "kind": "forall",
+  "vars": [{"name": "x", "sort": "real"}],
+  "body": {
+    "kind": "lt",
+    "lhs": {"type": "var", "name": "x", "sort": "real"},
+    "rhs": {"type": "const", "value": 1, "sort": "real"}
+  }
 }
 ```
 
