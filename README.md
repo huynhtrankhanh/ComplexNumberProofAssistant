@@ -32,7 +32,11 @@ The Chinese Theorem Prover is a formal proof system where:
 
 ### Facts
 - **Equality (eq)**: States that two expressions are equal (e.g., `x + 1 = 5`)
-- **Inequality (neq)**: States that two expressions are not equal (e.g., `x ≠ 0`)
+- **Disequality (neq)**: States that two expressions are not equal (e.g., `x ≠ 0`)
+- **Real comparisons (lt/le/gt/ge)**: Strict and non-strict inequalities over real-sorted expressions
+- **Quantifiers (forall/exists)**: Universally or existentially quantify real or complex variables within a fact
+
+Every variable or constant belongs to one of two sorts: **real** (`ℝ`) or **complex** (`ℂ`). Use `Expr.realVar('x')` / `Expr.complexVar('z')` (and their `Expr.realConst` counterparts) to construct explicitly sorted expressions. When a real term needs to live in the complex sort, inject it with `Expr.toComplex(realExpr)`, which corresponds to the canonical embedding ℝ → ℂ.
 
 ### Expressions
 Expressions are built from:
@@ -40,6 +44,7 @@ Expressions are built from:
 - **Constants**: Numbers like `0`, `1`, `-5`, or special values like `i`
 - **Operations**: `add` (+), `sub` (-), `mul` (*), `div` (/), `neg` (-), `pow` (^)
 - **Functions**: `conj` (conjugate), `Re` (real part), `Im` (imaginary part), `sqnorm` (squared norm)
+- **Sort bridge**: `toComplex` injects real expressions into the complex sort
 
 ### Commands (Chinese Names)
 
@@ -48,8 +53,9 @@ Expressions are built from:
    - Example: From `a * b / c ≠ 0`, prove `b ≠ 0`
 
 2. **多能 (duōnéng)** - "Versatile"
-   - Uses algebraic simplification to prove equations
+   - Uses algebraic simplification to prove equations and real-sorted inequalities
    - Automatically simplifies both sides and checks equivalence
+   - For `≤`/`≥` goals it rewrites the difference to a sum/product of non-negative terms and checks sign conditions using the current context (e.g. `x ≥ 0` facts)
 
 3. **反证 (fǎnzhèng)** - "Contradiction"
    - Proof by contradiction
@@ -90,6 +96,17 @@ Expressions are built from:
 ### Utilities
 - `serialize_proof`: Export the complete proof as a formatted script
 - `list_rewrite_rules`: Show available built-in rewrite rules
+
+### Real inequality reasoning
+
+The prover recognises several patterns that reduce inequalities to sums of obviously non-negative terms. Supply hypotheses such as `Expr.ge(Expr.realVar('a'), Expr.const(0))` so the checker can confirm positivity of factors and sums. The reasoning engine currently understands:
+
+- Even powers (e.g. `(a - b)^2`) are non-negative.
+- Products/divisions of non-negative expressions remain non-negative provided denominators are strictly positive.
+- Sums of non-negative expressions stay non-negative.
+- The AM-GM specific identity `((a + b + c)/3)^3 - a*b*c = ((a+b+c)((a-b)^2 + (b-c)^2 + (c-a)^2) + 6[(a-b)^2 c + (b-c)^2 a + (c-a)^2 b]) / 54`, which the prover synthesises automatically before running the non-negativity checks.
+
+See `am_gm_example.ts` for a full script that proves the three-variable AM-GM inequality under non-negativity assumptions.
 
 ## Example Workflow
 
@@ -158,72 +175,58 @@ Expressions are built from:
 
 ## Expression Building Examples
 
-### Simple variable
+### Complex variable
 ```json
-{"type": "var", "name": "x"}
+{"type": "var", "name": "z", "sort": "complex"}
 ```
 
-### Constant
+### Real constant
 ```json
-{"type": "const", "value": 5}
+{"type": "const", "value": 5, "sort": "real"}
 ```
 
-### Addition: x + y
+### Addition: x + y (real variables)
 ```json
 {
   "type": "op",
   "op": "add",
   "args": [
-    {"type": "var", "name": "x"},
-    {"type": "var", "name": "y"}
+    {"type": "var", "name": "x", "sort": "real"},
+    {"type": "var", "name": "y", "sort": "real"}
   ]
 }
 ```
 
-### Division: a / b
-```json
-{
-  "type": "op",
-  "op": "div",
-  "args": [
-    {"type": "var", "name": "a"},
-    {"type": "var", "name": "b"}
-  ]
-}
-```
-
-### Function: conj(x)
+### Function: conj(z)
 ```json
 {
   "type": "func",
   "name": "conj",
-  "args": [{"type": "var", "name": "x"}]
+  "sort": "complex",
+  "args": [{"type": "var", "name": "z", "sort": "complex"}]
 }
 ```
 
-### Complex: (x + 1) * (x - 1)
+### Real-to-complex bridge
 ```json
 {
-  "type": "op",
-  "op": "mul",
-  "args": [
-    {
-      "type": "op",
-      "op": "add",
-      "args": [
-        {"type": "var", "name": "x"},
-        {"type": "const", "value": 1}
-      ]
-    },
-    {
-      "type": "op",
-      "op": "sub",
-      "args": [
-        {"type": "var", "name": "x"},
-        {"type": "const", "value": 1}
-      ]
-    }
-  ]
+  "type": "func",
+  "name": "real_to_complex",
+  "sort": "complex",
+  "args": [{"type": "var", "name": "x", "sort": "real"}]
+}
+```
+
+### Quantified statement: ∀ x:ℝ. x < 1
+```json
+{
+  "kind": "forall",
+  "vars": [{"name": "x", "sort": "real"}],
+  "body": {
+    "kind": "lt",
+    "lhs": {"type": "var", "name": "x", "sort": "real"},
+    "rhs": {"type": "const", "value": 1, "sort": "real"}
+  }
 }
 ```
 
