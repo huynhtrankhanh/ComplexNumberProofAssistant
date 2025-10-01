@@ -433,38 +433,73 @@ export class Prover {
 
   private _cmd_duoneng(state: State, cmd: CmdDuoneng): boolean {
     const goal = state.goal;
-    if (goal.kind !== 'eq') { this.logger('多能 currently only supports equality goals'); return false; }
-    const dens = collectDenominatorsInExpr(goal.lhs).concat(collectDenominatorsInExpr(goal.rhs));
-    const needed: Expr[] = dens.filter(d => !isConstantExpr(d));
-    const supplied = new Set(cmd.denomProofs || []);
-    for (const name of supplied) {
-      const f = state.context.getFact(name);
-      if (!f) { this.logger(`denominator proof not found: ${name}`); return false; }
-      if (f.kind !== 'neq') { this.logger(`denominator proof '${name}' must be an inequality`); return false; }
-      if (!(f.rhs.type === 'const' && f.rhs.value === 0)) { this.logger(`denominator proof '${name}' must prove denom ≠ 0`); return false; }
-    }
-    for (const d of needed) {
-      let matched = false;
+    if (goal.kind === 'eq') {
+      const dens = collectDenominatorsInExpr(goal.lhs).concat(collectDenominatorsInExpr(goal.rhs));
+      const needed: Expr[] = dens.filter(d => !isConstantExpr(d));
+      const supplied = new Set(cmd.denomProofs || []);
       for (const name of supplied) {
         const f = state.context.getFact(name);
-        if (f && f.kind === 'neq' && exprEquals(f.lhs, d)) { matched = true; break; }
+        if (!f) { this.logger(`denominator proof not found: ${name}`); return false; }
+        if (f.kind !== 'neq') { this.logger(`denominator proof '${name}' must be an inequality`); return false; }
+        if (!(f.rhs.type === 'const' && f.rhs.value === 0)) { this.logger(`denominator proof '${name}' must prove denom ≠ 0`); return false; }
       }
-      if (!matched) { this.logger('A denominator was not proven non-zero: ' + exprToReadableString(d)); return false; }
+      for (const d of needed) {
+        let matched = false;
+        for (const name of supplied) {
+          const f = state.context.getFact(name);
+          if (f && f.kind === 'neq' && exprEquals(f.lhs, d)) { matched = true; break; }
+        }
+        if (!matched) { this.logger('A denominator was not proven non-zero: ' + exprToReadableString(d)); return false; }
+      }
+      const diff = `(${exprToMathJSStringOpaque(goal.lhs)}) - (${exprToMathJSStringOpaque(goal.rhs)})`;
+      console.log("original expression", diff);
+      try {
+        const s = math.simplify(math.rationalize(math.simplify(diff as any)));
+        const sStr = s.toString(); this.logger(`math.simplify -> ${sStr}`);
+        if (sStr === '0' || sStr === '0.0') {
+          state.explicitCompletion = true;
+          this.logger("frame complete");
+          return true;
+        }
+        this.logger("多能 simplify failed, can't prove with field axioms");
+        console.log(s.toString());
+        return false;
+      } catch (e) { this.logger('多能 simplify failed: ' + (e as Error).message); return false; }
     }
-    const diff = `(${exprToMathJSStringOpaque(goal.lhs)}) - (${exprToMathJSStringOpaque(goal.rhs)})`;
-    console.log("original expression", diff);
-    try {
-      const s = math.simplify(math.rationalize(math.simplify(diff as any)));
-      const sStr = s.toString(); this.logger(`math.simplify -> ${sStr}`);
-      if (sStr === '0' || sStr === '0.0') {
-        state.explicitCompletion = true;
-        this.logger("frame complete");
-        return true;
-      }
-      this.logger("多能 simplify failed, can't prove with field axioms");
-      console.log(s.toString());
-      return false;
-    } catch (e) { this.logger('多能 simplify failed: ' + (e as Error).message); return false; }
+
+    if (goal.kind === 'lt' || goal.kind === 'le' || goal.kind === 'gt' || goal.kind === 'ge') {
+      return this._proveRealComparison(state, goal);
+    }
+
+    this.logger('多能 currently only supports equality and real comparison goals');
+    return false;
+  }
+
+  private _proveRealComparison(state: State, goal: FactCmp): boolean {
+    const direction = goal.kind === 'ge' || goal.kind === 'gt' ? 'lhs' : 'rhs';
+    const diffRaw = direction === 'lhs'
+      ? Expr.sub(deepClone(goal.lhs), deepClone(goal.rhs))
+      : Expr.sub(deepClone(goal.rhs), deepClone(goal.lhs));
+
+    const rewoven = rewriteKnownNonNegativeForms(diffRaw);
+    const simplified = simplifyRealExpr(rewoven);
+    const prepared = rewriteKnownNonNegativeForms(simplified);
+
+    const context = state.context;
+    const comparisonKind = goal.kind === 'gt' || goal.kind === 'lt' ? 'strict' : 'weak';
+
+    const success = comparisonKind === 'weak'
+      ? isExprNonNegative(prepared, context)
+      : isExprPositive(prepared, context);
+
+    if (success) {
+      state.explicitCompletion = true;
+      this.logger('frame complete via real comparison reasoning');
+      return true;
+    }
+
+    this.logger('多能 comparison reasoning could not establish the inequality');
+    return false;
   }
 
   private _cmd_fanzheng(state: State, cmd: CmdFanzheng): boolean {
@@ -647,6 +682,391 @@ export function collectVarNames(f: Fact): string[] {
   }
   recFact(f);
   return [...s];
+}
+
+////////////////////////
+// Real inequality reasoning helpers
+////////////////////////
+
+function isZeroLikeConstant(v: string | number): boolean {
+  if (typeof v === 'number') return Math.abs(v) === 0;
+  if (typeof v === 'string') {
+    if (v.trim() === '') return false;
+    if (v.includes('/')) {
+      const [n, d] = v.split('/').map(part => Number(part.trim()));
+      if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return false;
+      return n === 0;
+    }
+    const parsed = Number(v);
+    return Number.isFinite(parsed) && parsed === 0;
+  }
+  return false;
+}
+
+function parseNumericValue(v: string | number): number | null {
+  if (typeof v === 'number') {
+    return Number.isFinite(v) ? v : null;
+  }
+  if (typeof v === 'string') {
+    if (v.includes('/')) {
+      const [n, d] = v.split('/').map(part => Number(part.trim()));
+      if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return null;
+      return n / d;
+    }
+    const parsed = Number(v);
+    if (Number.isFinite(parsed)) return parsed;
+    try {
+      const evaluated = math.evaluate(v);
+      if (typeof evaluated === 'number' && Number.isFinite(evaluated)) return evaluated;
+    } catch (e) {
+      // fallthrough
+    }
+  }
+  return null;
+}
+
+function isPositiveConstant(v: string | number): boolean {
+  const parsed = parseNumericValue(v);
+  return parsed !== null && parsed > 0;
+}
+
+function isNegativeConstant(v: string | number): boolean {
+  const parsed = parseNumericValue(v);
+  return parsed !== null && parsed < 0;
+}
+
+function isZeroExprLiteral(e: Expr): boolean {
+  return e.type === 'const' && isZeroLikeConstant(e.value);
+}
+
+function collectVarSorts(expr: Expr, acc: Record<string, Sort>): void {
+  if (expr.type === 'var') {
+    acc[expr.name] = expr.sort;
+    return;
+  }
+  if (expr.type === 'op' || expr.type === 'func') {
+    expr.args.forEach(arg => collectVarSorts(arg, acc));
+  }
+}
+
+function mathNodeToExpr(node: any, varSorts: Record<string, Sort>): Expr {
+  if (!node) throw new Error('invalid math node');
+  if (node.isParenthesisNode) {
+    return mathNodeToExpr(node.content, varSorts);
+  }
+  if (node.isSymbolNode) {
+    const name: string = node.name;
+    const sort = varSorts[name] || 'real';
+    return Expr.var(name, sort);
+  }
+  if (node.isConstantNode) {
+    const value = node.value as string;
+    const numeric = parseNumericValue(value);
+    return Expr.const(numeric !== null ? numeric : value, 'real');
+  }
+  if (node.isOperatorNode) {
+    const op = node.op;
+    const args = node.args.map((a: any) => mathNodeToExpr(a, varSorts));
+    if (op === '+') return Expr.add(...args);
+    if (op === '-') {
+      if (args.length === 1) return Expr.neg(args[0]);
+      if (args.length === 2) return Expr.sub(args[0], args[1]);
+      let current = args[0];
+      for (let i = 1; i < args.length; i++) current = Expr.sub(current, args[i]);
+      return current;
+    }
+    if (op === '*') return Expr.mul(...args);
+    if (op === '/') {
+      if (args.length !== 2) throw new Error('division expects two arguments');
+      return Expr.div(args[0], args[1]);
+    }
+    if (op === '^') {
+      if (args.length !== 2) throw new Error('pow expects two arguments');
+      return Expr.pow(args[0], args[1]);
+    }
+  }
+  if (node.isFunctionNode) {
+    const fnName: string = node.fn?.name || node.name;
+    const args = node.args.map((a: any) => mathNodeToExpr(a, varSorts));
+    return Expr.func(fnName, args, undefined);
+  }
+  throw new Error(`Unsupported mathjs node type: ${node.type}`);
+}
+
+function simplifyRealExpr(expr: Expr): Expr {
+  const exprStr = exprToMathJSStringReal(expr);
+  const varSorts: Record<string, Sort> = {};
+  collectVarSorts(expr, varSorts);
+  try {
+    const simplified = math.simplify(exprStr as any);
+    return mathNodeToExpr(simplified, varSorts);
+  } catch (e) {
+    return deepClone(expr);
+  }
+}
+
+function rewriteAMGM3(expr: Expr): Expr | null {
+  if (expr.type === 'op' && expr.op === 'sub') {
+    const lhs = expr.args[0];
+    const rhs = expr.args[1];
+    if (lhs.type === 'op' && lhs.op === 'pow' && lhs.args.length === 2) {
+      const base = lhs.args[0];
+      const exponent = lhs.args[1];
+      const exponentConst = exponent.type === 'const' ? parseNumericValue(exponent.value) : null;
+      if (exponentConst === 3) {
+        if (base.type === 'op' && base.op === 'div' && base.args.length === 2) {
+          const numerator = base.args[0];
+          const denominator = base.args[1];
+          if (denominator.type === 'const' && parseNumericValue(denominator.value) === 3) {
+            if (numerator.type === 'op' && numerator.op === 'add' && numerator.args.length === 3) {
+              const [a, b, c] = numerator.args.map(arg => deepClone(arg));
+              if (rhs.type === 'op' && rhs.op === 'mul' && rhs.args.length === 3) {
+                const [r1, r2, r3] = rhs.args;
+                if (exprEquals(r1, numerator.args[0]) && exprEquals(r2, numerator.args[1]) && exprEquals(r3, numerator.args[2])) {
+                  return buildAMGM3Decomposition(a, b, c);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (expr.type === 'op' && expr.op === 'div' && expr.args.length === 2) {
+    const numerator = expr.args[0];
+    const denominator = expr.args[1];
+    if (denominator.type === 'const' && parseNumericValue(denominator.value) === 27) {
+      if (numerator.type === 'op' && numerator.op === 'sub' && numerator.args.length === 2) {
+        const lhs = numerator.args[0];
+        const rhs = numerator.args[1];
+        if (lhs.type === 'op' && lhs.op === 'pow' && lhs.args.length === 2) {
+          const base = lhs.args[0];
+          const exponent = lhs.args[1];
+          const exponentConst = exponent.type === 'const' ? parseNumericValue(exponent.value) : null;
+          if (exponentConst === 3 && base.type === 'op' && base.op === 'add' && base.args.length === 3) {
+            if (rhs.type === 'op' && rhs.op === 'mul' && rhs.args.length === 3) {
+              const [a, b, c] = base.args.map(arg => deepClone(arg));
+              const [r1, r2, r3] = rhs.args;
+              if (exprEquals(r1, a) && exprEquals(r2, b) && exprEquals(r3, c)) {
+                return Expr.div(buildAMGM3Decomposition(a, b, c), Expr.const(27));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function buildAMGM3Decomposition(a: Expr, b: Expr, c: Expr): Expr {
+  const sumABC = Expr.add(deepClone(a), deepClone(b), deepClone(c));
+  const sqAB = Expr.pow(Expr.sub(deepClone(a), deepClone(b)), Expr.const(2));
+  const sqBC = Expr.pow(Expr.sub(deepClone(b), deepClone(c)), Expr.const(2));
+  const sqCA = Expr.pow(Expr.sub(deepClone(c), deepClone(a)), Expr.const(2));
+  const sumSquares = Expr.add(sqAB, sqBC, sqCA);
+
+  const mixTerms = Expr.add(
+    Expr.mul(Expr.pow(Expr.sub(deepClone(a), deepClone(b)), Expr.const(2)), deepClone(c)),
+    Expr.mul(Expr.pow(Expr.sub(deepClone(b), deepClone(c)), Expr.const(2)), deepClone(a)),
+    Expr.mul(Expr.pow(Expr.sub(deepClone(c), deepClone(a)), Expr.const(2)), deepClone(b))
+  );
+
+  const numerator = Expr.add(
+    Expr.mul(deepClone(sumABC), sumSquares),
+    Expr.mul(Expr.const(6), mixTerms)
+  );
+
+  return Expr.div(numerator, Expr.const(54));
+}
+
+function rewriteKnownNonNegativeForms(expr: Expr): Expr {
+  const rewritten = rewriteAMGM3(expr);
+  if (rewritten) return rewriteKnownNonNegativeForms(rewritten);
+  if (expr.type === 'op') {
+    return { ...expr, args: expr.args.map(arg => rewriteKnownNonNegativeForms(arg)) } as OpNode;
+  }
+  if (expr.type === 'func') {
+    return { ...expr, args: expr.args.map(arg => rewriteKnownNonNegativeForms(arg)) } as FuncNode;
+  }
+  return expr;
+}
+
+function contextHasComparison(context: Context, expr: Expr, kind: 'ge' | 'gt' | 'le' | 'lt'): boolean {
+  for (const name of context.keys()) {
+    const fact = context.getFact(name);
+    if (!fact) continue;
+    if (fact.kind === kind) {
+      if ((kind === 'ge' || kind === 'gt') && exprEquals(fact.lhs, expr) && isZeroExprLiteral(fact.rhs)) return true;
+      if ((kind === 'le' || kind === 'lt') && isZeroExprLiteral(fact.lhs) && exprEquals(fact.rhs, expr)) return true;
+    }
+  }
+  return false;
+}
+
+function contextHasEqualityZero(context: Context, expr: Expr): boolean {
+  for (const name of context.keys()) {
+    const fact = context.getFact(name);
+    if (!fact) continue;
+    if (fact.kind === 'eq') {
+      if (exprEquals(fact.lhs, expr) && isZeroExprLiteral(fact.rhs)) return true;
+      if (exprEquals(fact.rhs, expr) && isZeroExprLiteral(fact.lhs)) return true;
+    }
+  }
+  return false;
+}
+
+function getExprMemoKey(prefix: string, expr: Expr): string {
+  return prefix + JSON.stringify(expr);
+}
+
+function isExprNonNegative(expr: Expr, context: Context, memo = new Map<string, boolean>()): boolean {
+  const key = getExprMemoKey('nonneg:', expr);
+  if (memo.has(key)) return memo.get(key)!;
+
+  let result = false;
+  if (isZeroExprLiteral(expr)) result = true;
+  else if (contextHasComparison(context, expr, 'ge') || contextHasComparison(context, expr, 'gt')) result = true;
+  else if (expr.type === 'const') result = !isNegativeConstant(expr.value);
+  else if (expr.type === 'func') {
+    if (expr.name === 'sqnorm') result = true;
+    else result = expr.args.every(arg => isExprNonNegative(arg, context, memo));
+  } else if (expr.type === 'op') {
+    switch (expr.op) {
+      case 'add':
+        result = expr.args.every(arg => isExprNonNegative(arg, context, memo));
+        break;
+      case 'mul':
+        result = expr.args.every(arg => isExprNonNegative(arg, context, memo));
+        break;
+      case 'div':
+        result = expr.args.length === 2 && isExprNonNegative(expr.args[0], context, memo) && isExprPositive(expr.args[1], context, memo);
+        break;
+      case 'neg':
+        result = isExprNonPositive(expr.args[0], context, memo);
+        break;
+      case 'pow': {
+        const exponent = expr.args[1];
+        if (exponent.type === 'const') {
+          const expVal = parseNumericValue(exponent.value);
+          if (expVal !== null && Number.isInteger(expVal) && expVal % 2 === 0 && expVal >= 0) {
+            result = true;
+          } else if (expVal !== null && expVal > 0 && Number.isInteger(expVal)) {
+            result = isExprNonNegative(expr.args[0], context, memo);
+          }
+        }
+        break;
+      }
+      default:
+        result = false;
+    }
+  }
+
+  memo.set(key, result);
+  return result;
+}
+
+function isExprNonPositive(expr: Expr, context: Context, memo = new Map<string, boolean>()): boolean {
+  const key = getExprMemoKey('nonpos:', expr);
+  if (memo.has(key)) return memo.get(key)!;
+
+  let result = false;
+  if (isZeroExprLiteral(expr)) result = true;
+  else if (contextHasComparison(context, expr, 'le') || contextHasComparison(context, expr, 'lt')) result = true;
+  else if (expr.type === 'const') result = !isPositiveConstant(expr.value);
+  else if (expr.type === 'op' && expr.op === 'neg') result = isExprNonNegative(expr.args[0], context, memo);
+  else if (expr.type === 'op' && expr.op === 'mul') {
+    // product is non-positive if each factor is non-positive and the count of strictly negative factors is odd
+    let negativeCount = 0;
+    let determinate = true;
+    for (const arg of expr.args) {
+      if (isExprNegative(arg, context, memo)) negativeCount++;
+      else if (isExprNonNegative(arg, context, memo) && !isExprPositive(arg, context, memo)) {
+        // zero or non-negative but not positive
+      } else if (isExprNonPositive(arg, context, memo)) {
+        // ok, keep
+      } else {
+        determinate = false;
+        break;
+      }
+    }
+    if (determinate) {
+      result = negativeCount % 2 === 1;
+    }
+  }
+  memo.set(key, result);
+  return result;
+}
+
+function isExprNegative(expr: Expr, context: Context, memo = new Map<string, boolean>()): boolean {
+  const key = getExprMemoKey('neg:', expr);
+  if (memo.has(key)) return memo.get(key)!;
+  let result = false;
+  if (contextHasComparison(context, expr, 'lt')) result = true;
+  else if (expr.type === 'const') result = isNegativeConstant(expr.value);
+  else if (expr.type === 'op' && expr.op === 'neg') result = isExprPositive(expr.args[0], context, memo);
+  memo.set(key, result);
+  return result;
+}
+
+function isExprPositive(expr: Expr, context: Context, memo = new Map<string, boolean>()): boolean {
+  const key = getExprMemoKey('pos:', expr);
+  if (memo.has(key)) return memo.get(key)!;
+
+  let result = false;
+  if (contextHasComparison(context, expr, 'gt')) result = true;
+  else if (expr.type === 'const') result = isPositiveConstant(expr.value);
+  else if (expr.type === 'op') {
+    switch (expr.op) {
+      case 'mul': {
+        let hasPositive = false;
+        for (const arg of expr.args) {
+          if (!isExprNonNegative(arg, context, memo)) { result = false; memo.set(key, result); return result; }
+          if (isExprPositive(arg, context, memo)) hasPositive = true;
+          if (isZeroExprLiteral(arg)) { result = false; memo.set(key, result); return result; }
+        }
+        result = hasPositive;
+        break;
+      }
+      case 'div':
+        result = expr.args.length === 2 && isExprPositive(expr.args[0], context, memo) && isExprPositive(expr.args[1], context, memo);
+        break;
+      case 'add': {
+        let hasPositive = false;
+        for (const arg of expr.args) {
+          if (!isExprNonNegative(arg, context, memo)) { result = false; memo.set(key, result); return result; }
+          if (isExprPositive(arg, context, memo)) hasPositive = true;
+        }
+        result = hasPositive;
+        break;
+      }
+      case 'pow': {
+        const base = expr.args[0];
+        const exponent = expr.args[1];
+        if (exponent.type === 'const') {
+          const expVal = parseNumericValue(exponent.value);
+          if (expVal !== null && Number.isInteger(expVal) && expVal > 0) {
+            if (expVal % 2 === 0) {
+              result = isExprNonNegative(base, context, memo) && !isZeroExprLiteral(base) && !contextHasEqualityZero(context, base);
+            } else {
+              result = isExprPositive(base, context, memo);
+            }
+          }
+        }
+        break;
+      }
+      case 'neg':
+        result = isExprNegative(expr.args[0], context, memo);
+        break;
+      default:
+        result = false;
+    }
+  } else if (expr.type === 'func' && expr.name === 'sqnorm') {
+    result = !contextHasEqualityZero(context, expr.args[0]);
+  }
+
+  memo.set(key, result);
+  return result;
 }
 
 ////////////////////////

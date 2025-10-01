@@ -53,8 +53,9 @@ Expressions are built from:
    - Example: From `a * b / c ≠ 0`, prove `b ≠ 0`
 
 2. **多能 (duōnéng)** - "Versatile"
-   - Uses algebraic simplification to prove equations
+   - Uses algebraic simplification to prove equations and real-sorted inequalities
    - Automatically simplifies both sides and checks equivalence
+   - For `≤`/`≥` goals it rewrites the difference to a sum/product of non-negative terms and checks sign conditions using the current context (e.g. `x ≥ 0` facts)
 
 3. **反证 (fǎnzhèng)** - "Contradiction"
    - Proof by contradiction
@@ -95,6 +96,17 @@ Expressions are built from:
 ### Utilities
 - `serialize_proof`: Export the complete proof as a formatted script
 - `list_rewrite_rules`: Show available built-in rewrite rules
+
+### Real inequality reasoning
+
+The prover recognises several patterns that reduce inequalities to sums of obviously non-negative terms. Supply hypotheses such as `Expr.ge(Expr.realVar('a'), Expr.const(0))` so the checker can confirm positivity of factors and sums. The reasoning engine currently understands:
+
+- Even powers (e.g. `(a - b)^2`) are non-negative.
+- Products/divisions of non-negative expressions remain non-negative provided denominators are strictly positive.
+- Sums of non-negative expressions stay non-negative.
+- The AM-GM specific identity `((a + b + c)/3)^3 - a*b*c = ((a+b+c)((a-b)^2 + (b-c)^2 + (c-a)^2) + 6[(a-b)^2 c + (b-c)^2 a + (c-a)^2 b]) / 54`, which the prover synthesises automatically before running the non-negativity checks.
+
+See `am_gm_example.ts` for a full script that proves the three-variable AM-GM inequality under non-negativity assumptions.
 
 ## Example Workflow
 
